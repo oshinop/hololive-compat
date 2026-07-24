@@ -1,0 +1,11 @@
+Package: moe.oshino.hololive-compat
+Name: hololiveDreams iPadOS 15 Compatibility
+Version: 0.0.1
+Architecture: iphoneos-arm
+Description: Automatically applies the pre-dyld compatibility fix after hololiveDreams installs or updates.
+Maintainer: Local Build
+Author: Local Build
+Section: Tweaks
+Priority: optional
+Depends: firmware (>= 15.0), ldid
+Recommends: ai.akemi.appsyncunified

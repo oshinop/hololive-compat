@@ -1,0 +1,5 @@
+#!/bin/sh
+LAUNCHCTL=/usr/bin/launchctl
+PLIST=/Library/LaunchDaemons/moe.oshino.hololive-compat.plist
+"$LAUNCHCTL" bootout system "$PLIST" >/dev/null 2>&1 || "$LAUNCHCTL" unload "$PLIST" >/dev/null 2>&1 || true
+exit 0
