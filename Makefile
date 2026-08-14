@@ -6,7 +6,7 @@ DARWIN_SDK := $(shell xcrun --sdk macosx --show-sdk-path)
 HEADER_FLAGS := $(if $(wildcard $(SDK)/usr/include/mach-o/loader.h),,-isystem $(DARWIN_SDK)/usr/include/c++/v1 -isystem $(DARWIN_SDK)/usr/include)
 IOS_TARGET := arm64-apple-ios15.0
 SHIM_TARGET := arm64-apple-ios15.0
-VERSION := 0.0.1
+VERSION := 0.0.3
 PACKAGE_ID := moe.oshino.hololive-compat
 ROOTLESS_PACKAGE := $(BUILD)/$(PACKAGE_ID)_$(VERSION)_iphoneos-arm64.deb
 ROOTFUL_PACKAGE := $(BUILD)/$(PACKAGE_ID)_$(VERSION)_iphoneos-arm.deb
@@ -52,7 +52,7 @@ $(HOST_HELPER): src/hololive_compat.cpp
 
 $(ROOTLESS_PACKAGE): $(HELPER) $(SHIM) packaging/control packaging/postinst packaging/prerm packaging/postrm packaging/$(PACKAGE_ID).plist
 	rm -rf $(ROOTLESS_WORK) $@
-	mkdir -p $(ROOTLESS_WORK)/stage/DEBIAN $(ROOTLESS_WORK)/stage/var/jb/usr/libexec $(ROOTLESS_WORK)/stage/var/jb/usr/lib/hololive-compat $(ROOTLESS_WORK)/stage/var/jb/Library/LaunchDaemons $(ROOTLESS_WORK)/stage/var/jb/var/log $(ROOTLESS_WORK)/stage/var/jb/var/lib/hololive-compat
+	mkdir -p $(ROOTLESS_WORK)/stage/DEBIAN $(ROOTLESS_WORK)/stage/var/jb/usr/libexec $(ROOTLESS_WORK)/stage/var/jb/usr/lib/hololive-compat $(ROOTLESS_WORK)/stage/var/jb/Library/LaunchDaemons $(ROOTLESS_WORK)/stage/var/jb/var/log
 	cp packaging/control $(ROOTLESS_WORK)/stage/DEBIAN/control
 	cp packaging/postinst packaging/prerm packaging/postrm $(ROOTLESS_WORK)/stage/DEBIAN/
 	chmod 0755 $(ROOTLESS_WORK)/stage/DEBIAN/postinst $(ROOTLESS_WORK)/stage/DEBIAN/prerm $(ROOTLESS_WORK)/stage/DEBIAN/postrm
@@ -66,7 +66,7 @@ $(ROOTLESS_PACKAGE): $(HELPER) $(SHIM) packaging/control packaging/postinst pack
 
 $(ROOTFUL_PACKAGE): $(ROOTFUL_HELPER) $(SHIM) packaging/control.rootful packaging/postinst.rootful packaging/prerm.rootful packaging/postrm.rootful packaging/$(PACKAGE_ID).rootful.plist
 	rm -rf $(ROOTFUL_WORK) $@
-	mkdir -p $(ROOTFUL_WORK)/stage/DEBIAN $(ROOTFUL_WORK)/stage/usr/libexec $(ROOTFUL_WORK)/stage/usr/lib/hololive-compat $(ROOTFUL_WORK)/stage/Library/LaunchDaemons $(ROOTFUL_WORK)/stage/var/log $(ROOTFUL_WORK)/stage/var/lib/hololive-compat
+	mkdir -p $(ROOTFUL_WORK)/stage/DEBIAN $(ROOTFUL_WORK)/stage/usr/libexec $(ROOTFUL_WORK)/stage/usr/lib/hololive-compat $(ROOTFUL_WORK)/stage/Library/LaunchDaemons $(ROOTFUL_WORK)/stage/var/log
 	cp packaging/control.rootful $(ROOTFUL_WORK)/stage/DEBIAN/control
 	cp packaging/postinst.rootful $(ROOTFUL_WORK)/stage/DEBIAN/postinst
 	cp packaging/prerm.rootful $(ROOTFUL_WORK)/stage/DEBIAN/prerm

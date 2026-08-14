@@ -1,3 +1,4 @@
+#include <copyfile.h>
 #include <mach-o/loader.h>
 
 #include <algorithm>
@@ -9,7 +10,6 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <optional>
-#include <spawn.h>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -18,7 +18,6 @@
 #include <unistd.h>
 #include <vector>
 
-extern char **environ;
 
 #ifndef HOLOCOMPAT_PREFIX
 #define HOLOCOMPAT_PREFIX "/var/jb"
@@ -27,14 +26,17 @@ extern char **environ;
 namespace {
 
 constexpr const char *kBundleID = "game.qualiarts.hololive.dreams.com";
-constexpr const char *kUnityIdentifier = "com.unity3d.framework";
 constexpr const char *kApplicationRoot = "/var/containers/Bundle/Application";
 constexpr const char *kInstalledShim = HOLOCOMPAT_PREFIX "/usr/lib/hololive-compat/HoloCompat.dylib";
 constexpr const char *kShimLoadPath = "@rpath/HoloCompat.dylib";
 constexpr const char *kSwiftFoundationPath = "/usr/lib/swift/libswiftFoundation.dylib";
-constexpr const char *kStateDirectory = HOLOCOMPAT_PREFIX "/var/lib/hololive-compat";
-constexpr const char *kSignatureStamp = HOLOCOMPAT_PREFIX "/var/lib/hololive-compat/main-cdhash-v2";
-constexpr const char *kSigningTemporary = HOLOCOMPAT_PREFIX "/var/lib/hololive-compat/signing-file";
+constexpr const char *kTrollStoreBundleID = "com.opa334.TrollStore";
+constexpr const char *kTrollStoreMarker = "_TrollStore";
+constexpr const char *kTrollStoreHelperName = "trollstorehelper";
+constexpr const char *kTrollStoreLdidName = "ldid";
+constexpr const char *kZipPath = HOLOCOMPAT_PREFIX "/usr/bin/zip";
+constexpr const char *kCompatibilityMarkerName = ".hololive-compat";
+constexpr const char *kCompatibilityRevision = "1\n";
 constexpr uint32_t kIOS15 = 0x000F0000;
 constexpr const char *kPriceFormatStyleSymbol =
     "_$s8StoreKit7ProductV16priceFormatStyleSo9NSDecimala10FoundationE0eF0V8CurrencyVvg";
@@ -58,6 +60,22 @@ bool hasSuffix(const std::string &value, const char *suffix) {
 
 std::string joinPath(const std::string &left, const std::string &right) {
     return left.empty() || left.back() == '/' ? left + right : left + "/" + right;
+}
+
+std::string parentPath(const std::string &path) {
+    const size_t end = path.find_last_not_of('/');
+    if (end == std::string::npos) return "/";
+    const size_t slash = path.find_last_of('/', end);
+    if (slash == std::string::npos) return ".";
+    return slash == 0 ? "/" : path.substr(0, slash);
+}
+
+std::string baseName(const std::string &path) {
+    const size_t end = path.find_last_not_of('/');
+    if (end == std::string::npos) return {};
+    const size_t slash = path.find_last_of('/', end);
+    const size_t start = slash == std::string::npos ? 0 : slash + 1;
+    return path.substr(start, end - start + 1);
 }
 
 void writeAll(int fd, const uint8_t *data, size_t size) {
@@ -150,6 +168,100 @@ bool filesEqual(const std::string &left, const std::string &right) {
     ::close(rightFd);
     return equal;
 }
+
+bool fileContentsEqual(const std::string &path, const char *expected) {
+    struct stat metadata {};
+    const size_t expectedSize = std::strlen(expected);
+    if (::stat(path.c_str(), &metadata) != 0 || static_cast<size_t>(metadata.st_size) != expectedSize) return false;
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    std::vector<uint8_t> bytes(expectedSize);
+    size_t offset = 0;
+    while (offset != bytes.size()) {
+        const ssize_t count = ::read(fd, bytes.data() + offset, bytes.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            ::close(fd);
+            return false;
+        }
+        offset += static_cast<size_t>(count);
+    }
+    ::close(fd);
+    return std::memcmp(bytes.data(), expected, expectedSize) == 0;
+}
+
+void runProcess(const std::string &executable, const std::vector<std::string> &arguments,
+                const char *workingDirectory = nullptr) {
+    std::vector<char *> argv;
+    argv.reserve(arguments.size() + 2);
+    argv.push_back(const_cast<char *>(executable.c_str()));
+    for (const std::string &argument : arguments) argv.push_back(const_cast<char *>(argument.c_str()));
+    argv.push_back(nullptr);
+
+    const pid_t child = ::fork();
+    if (child < 0) throw Error(errnoMessage("fork " + executable));
+    if (child == 0) {
+        if (workingDirectory != nullptr && ::chdir(workingDirectory) != 0) {
+            std::fprintf(stderr, "hololive-compat[error]: chdir %s: %s\n", workingDirectory, std::strerror(errno));
+            ::_exit(127);
+        }
+        ::execv(executable.c_str(), argv.data());
+        std::fprintf(stderr, "hololive-compat[error]: exec %s: %s\n", executable.c_str(), std::strerror(errno));
+        ::_exit(127);
+    }
+
+    int status = 0;
+    while (::waitpid(child, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        throw Error(errnoMessage("wait for " + executable));
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return;
+    if (WIFEXITED(status)) {
+        throw Error(executable + " exited with status " + std::to_string(WEXITSTATUS(status)));
+    }
+    if (WIFSIGNALED(status)) {
+        throw Error(executable + " terminated by signal " + std::to_string(WTERMSIG(status)));
+    }
+    throw Error(executable + " terminated unexpectedly");
+}
+
+void removeTree(const std::string &path) {
+    struct stat metadata {};
+    if (::lstat(path.c_str(), &metadata) != 0) return;
+    if (S_ISDIR(metadata.st_mode)) {
+        DIR *directory = ::opendir(path.c_str());
+        if (directory != nullptr) {
+            while (dirent *entry = ::readdir(directory)) {
+                if (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0) continue;
+                removeTree(joinPath(path, entry->d_name));
+            }
+            ::closedir(directory);
+        }
+        (void)::rmdir(path.c_str());
+    } else {
+        (void)::unlink(path.c_str());
+    }
+}
+
+class TemporaryDirectory {
+public:
+    TemporaryDirectory() {
+        char pattern[] = "/var/tmp/hololive-compat.XXXXXX";
+        char *created = ::mkdtemp(pattern);
+        if (created == nullptr) throw Error(errnoMessage("create temporary directory"));
+        path_ = created;
+    }
+
+    ~TemporaryDirectory() { removeTree(path_); }
+
+    TemporaryDirectory(const TemporaryDirectory &) = delete;
+    TemporaryDirectory &operator=(const TemporaryDirectory &) = delete;
+
+    const std::string &path() const { return path_; }
+
+private:
+    std::string path_;
+};
 
 class Mapping {
 public:
@@ -732,14 +844,16 @@ std::optional<std::string> plistString(const std::string &path, const std::strin
 void writeFileAtomic(const std::string &path, const uint8_t *bytes, size_t size) {
     const std::string temporary = path + ".holocompat.tmp";
     struct stat metadata {};
-    if (::stat(path.c_str(), &metadata) != 0) throw Error(errnoMessage("stat " + path));
-    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, metadata.st_mode & 07777);
+    const bool exists = ::stat(path.c_str(), &metadata) == 0;
+    if (!exists && errno != ENOENT) throw Error(errnoMessage("stat " + path));
+    const mode_t mode = exists ? metadata.st_mode & 07777 : 0644;
+    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
     if (fd < 0) throw Error(errnoMessage("create " + temporary));
     try {
         writeAll(fd, bytes, size);
         if (::fsync(fd) != 0) throw Error(errnoMessage("fsync " + temporary));
-        (void)::fchown(fd, metadata.st_uid, metadata.st_gid);
-        (void)::fchmod(fd, metadata.st_mode & 07777);
+        if (exists) (void)::fchown(fd, metadata.st_uid, metadata.st_gid);
+        (void)::fchmod(fd, mode);
         if (::close(fd) != 0) throw Error(errnoMessage("close " + temporary));
         if (::rename(temporary.c_str(), path.c_str()) != 0) throw Error(errnoMessage("replace " + path));
     } catch (...) {
@@ -783,258 +897,14 @@ bool lowerPlistMinimum(const std::string &path) {
     return true;
 }
 
-bool patchBundle(const std::string &bundle, const std::string &shim, bool signAfterPatch);
-
-int runProcess(const std::vector<std::string> &arguments) {
-    if (arguments.empty()) return EINVAL;
-    std::vector<char *> argv;
-    argv.reserve(arguments.size() + 1);
-    for (const std::string &argument : arguments) argv.push_back(const_cast<char *>(argument.c_str()));
-    argv.push_back(nullptr);
-    pid_t pid = 0;
-    const int spawned = ::posix_spawn(&pid, arguments[0].c_str(), nullptr, nullptr, argv.data(), environ);
-    if (spawned != 0) return spawned;
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return errno;
-    }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
-}
-
-std::pair<int, std::string> runProcessCapture(const std::vector<std::string> &arguments) {
-    if (arguments.empty()) return {EINVAL, {}};
-    int outputPipe[2];
-    if (::pipe(outputPipe) != 0) return {errno, {}};
-
-    posix_spawn_file_actions_t actions;
-    ::posix_spawn_file_actions_init(&actions);
-    ::posix_spawn_file_actions_adddup2(&actions, outputPipe[1], STDOUT_FILENO);
-    ::posix_spawn_file_actions_addclose(&actions, outputPipe[0]);
-    ::posix_spawn_file_actions_addclose(&actions, outputPipe[1]);
-
-    std::vector<char *> argv;
-    argv.reserve(arguments.size() + 1);
-    for (const std::string &argument : arguments) argv.push_back(const_cast<char *>(argument.c_str()));
-    argv.push_back(nullptr);
-
-    pid_t pid = 0;
-    const int spawned = ::posix_spawn(&pid, arguments[0].c_str(), &actions, nullptr, argv.data(), environ);
-    ::posix_spawn_file_actions_destroy(&actions);
-    ::close(outputPipe[1]);
-    if (spawned != 0) {
-        ::close(outputPipe[0]);
-        return {spawned, {}};
-    }
-
-    std::string output;
-    char buffer[4096];
-    int readError = 0;
-    for (;;) {
-        const ssize_t count = ::read(outputPipe[0], buffer, sizeof(buffer));
-        if (count > 0) {
-            output.append(buffer, static_cast<size_t>(count));
-        } else if (count == 0) {
-            break;
-        } else if (errno != EINTR) {
-            readError = errno;
-            break;
-        }
-    }
-    ::close(outputPipe[0]);
-
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return {errno, std::move(output)};
-    }
-    if (readError != 0) return {readError, std::move(output)};
-    return {WIFEXITED(status) ? WEXITSTATUS(status) : 128, std::move(output)};
-}
-
-std::vector<std::string> machOFiles(const std::string &root) {
-    std::vector<std::string> files;
-    std::vector<std::string> directories = {root};
-    while (!directories.empty()) {
-        const std::string directory = std::move(directories.back());
-        directories.pop_back();
-        DIR *handle = ::opendir(directory.c_str());
-        if (!handle) throw Error(errnoMessage("open directory " + directory));
-        while (dirent *entry = ::readdir(handle)) {
-            if (entry->d_name[0] == '.') continue;
-            const std::string path = joinPath(directory, entry->d_name);
-            struct stat metadata {};
-            if (::lstat(path.c_str(), &metadata) != 0) {
-                ::closedir(handle);
-                throw Error(errnoMessage("stat " + path));
-            }
-            if (S_ISDIR(metadata.st_mode)) {
-                directories.push_back(path);
-            } else if (S_ISREG(metadata.st_mode) && isMachO(path)) {
-                files.push_back(path);
-            }
-        }
-        ::closedir(handle);
-    }
-    return files;
-}
-
-const char *installedLdid() {
-    const char *candidates[] = {"/var/jb/usr/bin/ldid", "/usr/bin/ldid"};
-    for (const char *candidate : candidates) {
-        if (::access(candidate, X_OK) == 0) return candidate;
-    }
-    return nullptr;
-}
-
-std::string mainExecutablePath(const std::string &bundle) {
-    const auto executable = plistString(joinPath(bundle, "Info.plist"), "CFBundleExecutable");
-    if (!executable || executable->empty()) throw Error("missing CFBundleExecutable in " + bundle);
-    return joinPath(bundle, *executable);
-}
-
-std::string codeDirectoryHash(const std::string &ldid, const std::string &path) {
-    const auto [status, output] = runProcessCapture({ldid, "-h", path});
-    if (status != 0) throw Error("ldid could not read the code hash for " + path);
-    constexpr const char *marker = "CDHash=";
-    const size_t begin = output.rfind(marker);
-    if (begin == std::string::npos) throw Error("ldid did not report a code hash for " + path);
-    const size_t value = begin + std::strlen(marker);
-    const size_t end = output.find_first_of("\r\n", value);
-    const std::string hash = output.substr(value, end == std::string::npos ? end : end - value);
-    if (hash.size() != 40 || !std::all_of(hash.begin(), hash.end(), [](char character) {
-            return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') ||
-                   (character >= 'A' && character <= 'F');
-        })) {
-        throw Error("ldid reported an invalid code hash for " + path);
-    }
-    return hash;
-}
-
-std::optional<std::string> readSignatureStamp() {
-    const int fd = ::open(kSignatureStamp, O_RDONLY);
-    if (fd < 0) {
-        if (errno == ENOENT) return std::nullopt;
-        throw Error(errnoMessage("open signature stamp"));
-    }
-    char bytes[64];
-    const ssize_t count = ::read(fd, bytes, sizeof(bytes));
-    const int saved = errno;
-    ::close(fd);
-    if (count < 0) {
-        errno = saved;
-        throw Error(errnoMessage("read signature stamp"));
-    }
-    return std::string(bytes, static_cast<size_t>(count));
-}
-
-bool signatureStampMatches(const std::string &bundle) {
-    const auto stamp = readSignatureStamp();
-    if (!stamp) return false;
-    const char *ldid = installedLdid();
-    if (!ldid) throw Error("ldid is required to verify the application signature state");
-    return *stamp == codeDirectoryHash(ldid, mainExecutablePath(bundle));
-}
-
-void saveSignatureStamp(const std::string &bundle) {
-    const char *ldid = installedLdid();
-    if (!ldid) throw Error("ldid is required to record the application signature state");
-    const std::string hash = codeDirectoryHash(ldid, mainExecutablePath(bundle));
-    if (::mkdir(kStateDirectory, 0755) != 0 && errno != EEXIST) {
-        throw Error(errnoMessage("create signature state directory"));
-    }
-    const std::string temporary = std::string(kSignatureStamp) + ".tmp";
-    ::unlink(temporary.c_str());
-    int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) throw Error(errnoMessage("create signature stamp"));
-    try {
-        writeAll(fd, reinterpret_cast<const uint8_t *>(hash.data()), hash.size());
-        if (::fsync(fd) != 0) throw Error(errnoMessage("fsync signature stamp"));
-        const int closeResult = ::close(fd);
-        fd = -1;
-        if (closeResult != 0) throw Error(errnoMessage("close signature stamp"));
-        if (::rename(temporary.c_str(), kSignatureStamp) != 0) throw Error(errnoMessage("replace signature stamp"));
-    } catch (...) {
-        if (fd >= 0) ::close(fd);
-        ::unlink(temporary.c_str());
-        throw;
-    }
-}
+bool patchBundle(const std::string &bundle, const std::string &shim);
 
 
-void trustBundle(const std::string &bundle) {
-    const char *jbctlCandidates[] = {"/var/jb/basebin/jbctl", "/usr/bin/jbctl"};
-    const char *ldid = installedLdid();
-    const char *jbctl = nullptr;
-    for (const char *candidate : jbctlCandidates) {
-        if (::access(candidate, X_OK) == 0) {
-            jbctl = candidate;
-            break;
-        }
-    }
-    if (!ldid) throw Error("ldid is required to add the modified application to the jailbreak trust cache");
-    if (!jbctl) {
-        log("warning", "jbctl is unavailable; AppSync or equivalent code-signing support is required");
-        return;
-    }
-
-    size_t trusted = 0;
-    for (const std::string &path : machOFiles(bundle)) {
-        const std::string hash = codeDirectoryHash(ldid, path);
-        const int status = runProcess({jbctl, "trustcache", "add", hash});
-        if (status != 0) throw Error("jbctl failed to trust " + path + " with status " + std::to_string(status));
-        ++trusted;
-    }
-    log("info", "added " + std::to_string(trusted) + " code signatures to the jailbreak trust cache");
-}
-
-void addUnique(std::vector<std::string> &paths, const std::string &path) {
-    if (std::find(paths.begin(), paths.end(), path) == paths.end()) paths.push_back(path);
-}
-
-std::string codeDirectoryIdentifier(const std::string &ldid, const std::string &path) {
-    if (hasSuffix(path, "/UnityFramework.framework/UnityFramework")) return kUnityIdentifier;
-    if (hasSuffix(path, "/hololiveDreams")) return kBundleID;
-    const auto [status, output] = runProcessCapture({ldid, "-h", path});
-    if (status != 0) throw Error("ldid could not read the code identifier for " + path);
-    constexpr const char *marker = "Identifier=";
-    const size_t begin = output.rfind(marker);
-    if (begin == std::string::npos) throw Error("ldid did not report a code identifier for " + path);
-    const size_t value = begin + std::strlen(marker);
-    const size_t end = output.find_first_of("\r\n", value);
-    const std::string identifier = output.substr(value, end == std::string::npos ? end : end - value);
-    if (identifier.empty()) throw Error("ldid reported an empty code identifier for " + path);
-    return identifier;
-}
-
-void signMachOs(const std::vector<std::string> &paths) {
-    const char *ldid = installedLdid();
-    if (!ldid) throw Error("ldid is required to sign the modified application");
-    if (::mkdir(kStateDirectory, 0755) != 0 && errno != EEXIST) {
-        throw Error(errnoMessage("create signing state directory"));
-    }
-    const std::string signingTemporary = kSigningTemporary;
-    for (const std::string &path : paths) {
-        const std::string identifier = codeDirectoryIdentifier(ldid, path);
-        try {
-            copyFileAtomic(path, signingTemporary);
-            const int status = runProcess({ldid, "-M", "-S", "-I" + identifier, signingTemporary});
-            if (status != 0) throw Error("ldid failed for " + path + " with status " + std::to_string(status));
-            copyFileAtomic(signingTemporary, path);
-            ::unlink(signingTemporary.c_str());
-        } catch (...) {
-            ::unlink(signingTemporary.c_str());
-            ::unlink((signingTemporary + ".holocompat.tmp").c_str());
-            throw;
-        }
-    }
-    log("info", "atomically signed " + std::to_string(paths.size()) + " compatibility binaries");
-}
-
-bool patchBundle(const std::string &bundle, const std::string &shim, bool signAfterPatch) {
+bool patchBundle(const std::string &bundle, const std::string &shim) {
     const std::string frameworks = joinPath(bundle, "Frameworks");
     if (::mkdir(frameworks.c_str(), 0755) != 0 && errno != EEXIST) throw Error(errnoMessage("mkdir " + frameworks));
     const std::string installedShim = joinPath(frameworks, "HoloCompat.dylib");
     bool changed = false;
-    std::vector<std::string> changedMachOs;
     if (!filesEqual(shim, installedShim)) {
         copyFileAtomic(shim, installedShim);
         changed = true;
@@ -1059,27 +929,20 @@ bool patchBundle(const std::string &bundle, const std::string &shim, bool signAf
                 directories.push_back(path);
             } else if (S_ISREG(metadata.st_mode)) {
                 if (std::strcmp(entry->d_name, "Info.plist") == 0) changed |= lowerPlistMinimum(path);
-                if (patchMachOFile(path)) {
-                    changed = true;
-                    addUnique(changedMachOs, path);
-                }
+                changed |= patchMachOFile(path);
             }
         }
         ::closedir(handle);
     }
 
-    if (signAfterPatch) {
-        if (!changedMachOs.empty()) {
-            signMachOs(changedMachOs);
-            saveSignatureStamp(bundle);
-        } else if (!signatureStampMatches(bundle)) {
-            addUnique(changedMachOs, mainExecutablePath(bundle));
-            addUnique(changedMachOs, joinPath(frameworks, "UnityFramework.framework/UnityFramework"));
-            signMachOs(changedMachOs);
-            saveSignatureStamp(bundle);
-        }
-        trustBundle(bundle);
+    const std::string marker = joinPath(bundle, kCompatibilityMarkerName);
+    if (!fileContentsEqual(marker, kCompatibilityRevision)) {
+        writeFileAtomic(marker, reinterpret_cast<const uint8_t *>(kCompatibilityRevision),
+                        std::strlen(kCompatibilityRevision));
+        changed = true;
+        log("info", "recorded compatibility revision in " + marker);
     }
+
     if (!changed) log("info", "already compatible: " + bundle);
     return changed;
 }
@@ -1092,7 +955,8 @@ std::optional<std::string> bundleIdentifier(const std::string &bundle) {
     }
 }
 
-std::vector<std::string> installedTargetBundles(const std::string &applicationRoot) {
+std::vector<std::string> installedBundlesWithIdentifier(const std::string &applicationRoot,
+                                                        const char *targetIdentifier) {
     std::vector<std::string> result;
     DIR *root = ::opendir(applicationRoot.c_str());
     if (!root) throw Error(errnoMessage("open " + applicationRoot));
@@ -1105,7 +969,7 @@ std::vector<std::string> installedTargetBundles(const std::string &applicationRo
             if (entry->d_name[0] == '.' || !hasSuffix(entry->d_name, ".app")) continue;
             const std::string bundle = joinPath(containerPath, entry->d_name);
             const auto identifier = bundleIdentifier(bundle);
-            if (identifier && *identifier == kBundleID) result.push_back(bundle);
+            if (identifier && *identifier == targetIdentifier) result.push_back(bundle);
         }
         ::closedir(contents);
     }
@@ -1113,11 +977,77 @@ std::vector<std::string> installedTargetBundles(const std::string &applicationRo
     return result;
 }
 
+std::vector<std::string> installedTargetBundles(const std::string &applicationRoot) {
+    return installedBundlesWithIdentifier(applicationRoot, kBundleID);
+}
+
+struct TrollStoreTools {
+    std::string helper;
+    std::string ldid;
+};
+
+std::optional<TrollStoreTools> trollStoreTools(const std::string &applicationRoot) {
+    for (const std::string &bundle : installedBundlesWithIdentifier(applicationRoot, kTrollStoreBundleID)) {
+        const std::string helper = joinPath(bundle, kTrollStoreHelperName);
+        const std::string ldid = joinPath(bundle, kTrollStoreLdidName);
+        if (::access(helper.c_str(), X_OK) == 0 && ::access(ldid.c_str(), X_OK) == 0) {
+            return TrollStoreTools{helper, ldid};
+        }
+    }
+    return std::nullopt;
+}
+
+bool isTrollStoreBundle(const std::string &bundle) {
+    return ::access(joinPath(parentPath(bundle), kTrollStoreMarker).c_str(), F_OK) == 0;
+}
+
+void patchTrollStoreBundle(const std::string &bundle, const std::string &shim,
+                           const std::string &applicationRoot) {
+    const auto tools = trollStoreTools(applicationRoot);
+    if (!tools) throw Error("TrollStore installation found, but its signing tools are unavailable");
+    if (::access(kZipPath, X_OK) != 0) throw Error(errnoMessage(std::string("execute ") + kZipPath));
+
+    TemporaryDirectory workspace;
+    const std::string payload = joinPath(workspace.path(), "Payload");
+    if (::mkdir(payload.c_str(), 0755) != 0) throw Error(errnoMessage("create " + payload));
+    const std::string stagedBundle = joinPath(payload, baseName(bundle));
+    log("info", "staging TrollStore bundle " + bundle);
+    const copyfile_flags_t flags = COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_NOFOLLOW | COPYFILE_CLONE;
+    if (::copyfile(bundle.c_str(), stagedBundle.c_str(), nullptr, flags) != 0) {
+        throw Error(errnoMessage("stage " + bundle));
+    }
+
+    patchBundle(stagedBundle, shim);
+
+    // A modified TrollStore signature still carries its custom certificate chain.
+    // Ad-hoc signing first prevents TrollStore from mistaking it for an unchanged pre-signed app.
+    runProcess(tools->ldid, {"-s", stagedBundle});
+
+    const std::string archive = joinPath(workspace.path(), "hololive-compat.ipa");
+    runProcess(kZipPath, {"-q", "-r", "-0", "-y", archive, "Payload"}, workspace.path().c_str());
+    runProcess(tools->helper, {"install", "force", archive});
+    log("info", "TrollStore re-signed and installed compatible bundle " + bundle);
+}
+
+void patchInstalledBundle(const std::string &bundle, const std::string &shim,
+                          const std::string &applicationRoot) {
+    const std::string marker = joinPath(bundle, kCompatibilityMarkerName);
+    const std::string installedShim = joinPath(joinPath(bundle, "Frameworks"), "HoloCompat.dylib");
+    if (fileContentsEqual(marker, kCompatibilityRevision) && ::access(installedShim.c_str(), R_OK) == 0) {
+        return;
+    }
+    if (isTrollStoreBundle(bundle)) {
+        patchTrollStoreBundle(bundle, shim, applicationRoot);
+    } else {
+        patchBundle(bundle, shim);
+    }
+}
+
 void usage(const char *program) {
     std::fprintf(stderr,
         "usage:\n"
-        "  %s --scan [--application-root PATH] [--shim PATH] [--no-sign]\n"
-        "  %s --patch-bundle APP_PATH --shim PATH [--no-sign]\n",
+        "  %s --scan [--settle-seconds N] [--application-root PATH] [--shim PATH]\n"
+        "  %s --patch-bundle APP_PATH --shim PATH\n",
         program, program);
 }
 
@@ -1127,15 +1057,22 @@ int main(int argc, char **argv) {
     std::optional<std::string> bundle;
     std::string shim = kInstalledShim;
     std::string applicationRoot = kApplicationRoot;
+    unsigned int settleSeconds = 0;
     bool scan = false;
-    bool signAfterPatch = true;
 
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
         if (argument == "--scan") {
             scan = true;
-        } else if (argument == "--no-sign") {
-            signAfterPatch = false;
+        } else if (argument == "--settle-seconds" && index + 1 < argc) {
+            char *end = nullptr;
+            errno = 0;
+            const unsigned long value = std::strtoul(argv[++index], &end, 10);
+            if (errno != 0 || end == argv[index] || *end != '\0' || value > 300) {
+                usage(argv[0]);
+                return 2;
+            }
+            settleSeconds = static_cast<unsigned int>(value);
         } else if (argument == "--shim" && index + 1 < argc) {
             shim = argv[++index];
         } else if (argument == "--application-root" && index + 1 < argc) {
@@ -1148,7 +1085,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (scan == bundle.has_value() || ::access(shim.c_str(), R_OK) != 0) {
+    if (scan == bundle.has_value() || (!scan && settleSeconds != 0) || ::access(shim.c_str(), R_OK) != 0) {
         usage(argv[0]);
         if (::access(shim.c_str(), R_OK) != 0) log("error", "cannot read shim " + shim);
         return 2;
@@ -1156,10 +1093,11 @@ int main(int argc, char **argv) {
 
     try {
         if (bundle) {
-            patchBundle(*bundle, shim, signAfterPatch);
+            patchBundle(*bundle, shim);
         } else {
+            while (settleSeconds != 0) settleSeconds = ::sleep(settleSeconds);
             for (const std::string &installed : installedTargetBundles(applicationRoot)) {
-                patchBundle(installed, shim, signAfterPatch);
+                patchInstalledBundle(installed, shim, applicationRoot);
             }
         }
         return 0;
